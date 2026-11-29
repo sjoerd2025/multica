@@ -1,0 +1,158 @@
+---
+title: External sandboxes
+description: Connect external sandbox compute to the Multica cloud runtime protocol, with an Agent Substrate exec example.
+---
+
+import { Callout } from "fumadocs-ui/components/callout";
+
+An external sandbox supplies isolated compute. Multica still owns workspace access, agent-to-runtime bindings, run routing, and run records. A bridge between these systems would register a cloud runtime, claim a run (`task_id` in the API), provision a sandbox, execute the agent, and return its output and usage.
+
+<Callout type="warning">
+This page ships a **client-only reference implementation**, `sandbox-exec`. It executes commands in an existing Agent Substrate actor. It does not register a Multica runtime, claim runs, provision actors, or report usage. No real sandbox account or Substrate cluster was exercised. Validate the API mapping and deployment with your own cluster before using it for agent work.
+</Callout>
+
+## Architecture and provider boundary
+
+The intended bridge flow is:
+
+```text
+User ── bind agent to runtime ──> Multica server
+Multica server <── register / heartbeat / claim ── Sandbox bridge
+Sandbox bridge ── create / exec / terminate ──> External sandbox
+Sandbox bridge <── output / logs ───────────── External sandbox
+Multica server <── result / usage ──────────── Sandbox bridge
+```
+
+The [daemon runtime protocol](/daemon-runtimes) provides the control path. Multica's routing logic selects the agent's bound runtime. The gateway or exec proxy provides the data path to provisioned compute. “Agent router” and “Envoy gateway” name roles in this architecture; they are not extra products that this guide asks you to install. This reference does not add or reconfigure a Multica gateway.
+
+The worked example uses [Agent Substrate](https://github.com/agent-substrate/substrate), the Kubernetes sandbox runtime, and its [Sandbox demo](https://github.com/agent-substrate/substrate/blob/v1.0.1/demos/sandbox/README.md). Substrate has its own ingress router, `atenet-router`, with Envoy routing. That router is separate from Multica's run routing. It selects a Substrate actor from the `ate-target-actor: <atespace>/<actor>` header.
+
+### Why this implementation stops at exec
+
+Substrate's [public lifecycle API](https://github.com/agent-substrate/substrate/blob/v1.0.1/api/ateapi/v1/ateapi.proto) uses **gRPC**, not REST. The demo's [HTTP server](https://github.com/agent-substrate/substrate/blob/v1.0.1/demos/sandbox/main.go) exposes only `POST /process`. There are no documented REST `create`, `stop`, or usage endpoints to map to the proposed bridge. Its exec response is also buffered JSON, not a log stream.
+
+The implementation therefore uses the client-only fallback. It keeps the HTTP mapping in `server/internal/sandboxruntime`, behind the small `Executor` interface. Another exec provider can implement this interface. A complete lifecycle provider seam must add create and terminate operations when the gRPC integration is implemented. The reserved reference provider name is `substrate_sandbox`; the client does not register it.
+
+## Prepare a sandbox
+
+### Cluster and credentials
+
+You need access to a Substrate cluster, an atespace, and a sandbox actor template. Substrate is not a hosted account-and-API-key service in this example. Follow the upstream [installation guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/operator-install.md) and [authentication guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/authentication.md).
+
+Deploy the upstream Sandbox demo in its own checkout:
+
+```bash
+go run ./cmd/ate-setup deploy demo sandbox
+kubectl ate create actor multica-reference -a ate-demo-sandbox --template sandbox-template
+kubectl ate proxy actor multica-reference -a ate-demo-sandbox
+```
+
+Keep the proxy terminal open. It exposes the actor at `http://localhost:8000` and handles the upstream ingress authentication. Only loopback URLs may use plain HTTP in the reference client.
+
+The stock demo image contains Alpine tools, not an authenticated agent CLI. For agent execution, build a template image that contains your chosen CLI and the `/process` server. Use the upstream template guide for the digest-pinned image, compute limits, and worker selection. Prepare its working directory and repository checkout before invoking the CLI; `/process` does not clone repositories. Each request starts a fresh subprocess, so pass `--cwd` rather than relying on a previous `cd` command.
+
+<Callout type="warning">
+The upstream demo executes arbitrary commands and has no application authorization checks. Keep it on a trusted path. For direct router access, use an authorized mTLS client identity. For a gateway, enforce authentication and actor access there. Do not expose the demo to an untrusted network.
+</Callout>
+
+For direct HTTPS router access, configure `ca_file`, `cert_file`, and `key_file`. `router_token` is optional and is for an operator-owned authenticated proxy; it is not a Substrate lifecycle API key. Follow the upstream router's [client setup](https://github.com/agent-substrate/substrate/blob/v1.0.1/cmd/atenet/internal/router/README.md). Keep the Multica PAT, router private key, and proxy token on the bridge host. They are never included in the exec payload. Configure model access and credential injection using Substrate's [egress guide](https://github.com/agent-substrate/substrate/blob/v1.0.1/docs/guides/egress-credential-injection.md); the reference client does not create an actor egress policy.
+
+### Build and configure the client
+
+From the Multica checkout:
+
+```bash
+cd server
+go build -o bin/sandbox-exec ./cmd/sandbox-exec
+```
+
+The server container also includes `/app/sandbox-exec`. Run it explicitly; the server does not launch it.
+
+Create a private JSON file, for example `sandbox.json`:
+
+```json
+{
+  "router_url": "http://localhost:8000",
+  "atespace": "ate-demo-sandbox",
+  "actor": "multica-reference",
+  "multica_url": "https://api.multica.ai",
+  "workspace_id": "YOUR-WORKSPACE-UUID"
+}
+```
+
+Use the HTTP API base URL of your Multica deployment, not a WebSocket URL. Supply a [personal access token](/auth-tokens) with access to the workspace in `MULTICA_TOKEN`. Keep the file private with `chmod 600 sandbox.json` if it contains credentials. Supplied JSON fields override environment variables; omitted fields retain their environment values.
+
+| JSON field | Environment variable |
+| --- | --- |
+| `router_url` | `SUBSTRATE_ROUTER_URL` |
+| `router_token` | `SUBSTRATE_ROUTER_TOKEN` |
+| `atespace` | `SUBSTRATE_ATESPACE` |
+| `actor` | `SUBSTRATE_ACTOR` |
+| `ca_file` | `SUBSTRATE_CA_FILE` |
+| `cert_file` | `SUBSTRATE_CERT_FILE` |
+| `key_file` | `SUBSTRATE_KEY_FILE` |
+| `multica_url` | `MULTICA_SERVER_URL` |
+| `multica_token` | `MULTICA_TOKEN` |
+| `workspace_id` | `MULTICA_WORKSPACE_ID` |
+
+Unknown fields and malformed JSON fail configuration loading. Client certificate and key must be supplied together. HTTPS verifies the server certificate; there is no insecure TLS mode.
+
+### Check access and execute
+
+```bash
+./bin/sandbox-exec --config sandbox.json --check
+./bin/sandbox-exec --config sandbox.json --timeout 30s -- /bin/ls -la
+```
+
+Check mode reads the Multica workspace and executes `/bin/true` in the existing actor. It does not register a runtime or claim a run. It does not verify lifecycle permissions, model access, or CLI installation.
+
+Once your template has a non-interactive agent CLI and a repository at `/work/repo`, invoke it with its own arguments. For example, a Claude Code template can accept:
+
+```bash
+./bin/sandbox-exec --config sandbox.json --cwd /work/repo --timeout 10m -- \
+  claude -p "Summarize this repository" --output-format text
+```
+
+The client preserves argv boundaries. It does not wrap the command in a shell. It prints stdout and stderr after the command finishes and returns its exit code. The response is limited to 8 MiB. An HTTP timeout, disconnect, redirect, or malformed response is an error and is not retried: the command may already have run.
+
+On SIGINT or SIGTERM, the client cancels its HTTP request. The demo uses the request context for the process. This is not proof that descendant processes stopped. Delete the actor to terminate its workload and release its worker when finished:
+
+```bash
+kubectl ate delete actor multica-reference -a ate-demo-sandbox
+```
+
+## Implementation contract for a complete bridge
+
+Use `server/internal/qoderruntime` as the structural template, with serial execution. A complete bridge must implement these steps before you bind a Multica agent to `substrate_sandbox`:
+
+1. Check workspace access and the Substrate actor template. Store a stable daemon identity and a private, single-instance journal. Keep credentials out of the journal.
+2. Register one runtime through `POST /api/daemon/register`, with `workspace_id`, `daemon_id`, `device_name`, and a `runtimes` entry whose `type` is `substrate_sandbox`, `status` is `online`, and `runtime_mode` is `cloud`. Validate the returned runtime ID and provider.
+3. Heartbeat through `POST /api/daemon/heartbeat` while a run executes. Claim only one run through `POST /api/daemon/runtimes/{runtime_id}/tasks/claim`. Registering with a normal PAT accepts arbitrary provider strings today. The special managed-registration rules apply to `qoder_cloud`; no handler change is needed for the new provider.
+4. Start a dispatched run with `POST /api/daemon/tasks/{task_id}/start`. Resolve its issue prompt, instructions, repositories, and supported credentials. Reject unsupported run types rather than silently dropping context.
+5. Use Substrate `Control.CreateActor`, configure its egress policy, and call `Control.ResumeActor`. Execute through `/process` with the actor routing header. Save the session identity through `POST /api/daemon/tasks/{task_id}/session`. Do not replay ambiguous create or exec requests after a restart.
+6. Poll `GET /api/daemon/tasks/{task_id}/status` during execution. On cancellation or shutdown, call `Control.DeleteActor` and wait for termination. Use `POST /api/daemon/tasks/{task_id}/cancel-ack` only after cleanup. Persist and retry failed cleanup without accepting another run.
+7. Report real CLI token usage with `POST /api/daemon/tasks/{task_id}/usage`, then return output through `/complete`, or an error through `/fail`. Persist pending delivery so a server outage does not lose the result. Delete the actor after execution, including create/exec error paths.
+
+Create or update the agent's `runtime_id` through the existing [agent configuration API](/cli) only after a working bridge has registered that runtime. The runtime ID is the registration response ID, not the Substrate actor name. This client-only build cannot provide that ID or execute an assigned Multica run.
+
+### Usage contract
+
+The existing task usage records accept `provider`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, optional `cost_usd_ticks` (1e-10 USD), and optional `credits_micros`. They do not accept sandbox CPU-seconds or elapsed milliseconds as a billing unit. A complete bridge can parse the agent CLI's actual token usage and report it under its model provider. It must not convert wall-clock time into tokens or invent a credit price. Multica records run duration from start and completion times.
+
+The Sandbox demo returns only `stdout`, `stderr`, `exitCode`, and optional `error`. It supplies no token or compute bill. This implementation therefore sends **no usage report**.
+
+## Exact calls and verification boundary
+
+The shipped command makes these calls:
+
+| Mode | Call | Purpose |
+| --- | --- | --- |
+| `--check` | Multica `GET /api/workspaces/{workspace_id}` | Verify PAT access and workspace identity |
+| `--check` | Sandbox `POST /process` with `{"command":["/bin/true"],"timeout":"10s"}` | Verify exec access to the existing actor |
+| Normal exec | Sandbox `POST /process` with `command`, optional `cwd`, `envvars`, and `timeout` | Run the supplied argv |
+
+Sandbox requests carry `ate-target-actor`; Multica requests carry the PAT and `X-Workspace-ID`. The command makes no create, terminate, runtime-registration, task-claim, or usage calls. Operator `kubectl ate` commands use the upstream gRPC lifecycle API separately.
+
+Fake HTTP servers cover exec mapping, failure responses, cancellation, and access checks. A human must verify mTLS ingress, actor provisioning and deletion, CLI/model access, egress policy, and command behavior on a real cluster. Live log streaming, durable sessions, result delivery, usage collection, and recovery remain work for the lifecycle bridge. Pooling, scaling, runtime cards, agent catalogs, quick-create flows, and chat notice handling are outside this reference.
+
+For the standard path that works today, use the [Quickstart](/cloud-quickstart) or [daemon runtimes](/daemon-runtimes).

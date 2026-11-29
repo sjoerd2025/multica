@@ -35,6 +35,7 @@
     "---Runtime & execution---",
     "tasks",
     "daemon-runtimes",
+    "external-sandboxes",
     "install-agent-runtime",
     "providers",
     "environments",
