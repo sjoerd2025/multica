@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -57,9 +58,9 @@ func TestExecFailures(t *testing.T) {
 		{"oversize", strings.Repeat("x", responseLimit+1), 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
+			var calls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
+				calls.Add(1)
 				w.Header().Set("Location", "/other")
 				w.WriteHeader(tc.status)
 				fmt.Fprint(w, tc.body)
@@ -72,8 +73,8 @@ func TestExecFailures(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			_, err = client.Exec(ctx, Request{Command: []string{"fake-agent"}})
-			if err == nil || strings.Contains(err.Error(), "secret") || calls != 1 {
-				t.Fatalf("calls=%d error=%v", calls, err)
+			if err == nil || strings.Contains(err.Error(), "secret") || calls.Load() != 1 {
+				t.Fatalf("calls=%d error=%v", calls.Load(), err)
 			}
 		})
 	}

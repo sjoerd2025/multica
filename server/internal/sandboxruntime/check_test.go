@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 )
 
@@ -22,9 +23,9 @@ func TestCheckAPIAccess(t *testing.T) {
 				fmt.Fprintf(w, `{"id":%q}`, testWorkspace)
 			}))
 			defer multica.Close()
-			calls := 0
+			var calls atomic.Int32
 			sandbox := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
+				calls.Add(1)
 				var in Request
 				if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Command) != 1 || in.Command[0] != "/bin/true" || in.Timeout != "10s" {
 					t.Error("check must execute only /bin/true with a bounded timeout")
@@ -39,11 +40,11 @@ func TestCheckAPIAccess(t *testing.T) {
 			}
 			err = Check(context.Background(), cfg, client)
 			if status == 200 {
-				if err != nil || calls != 1 {
-					t.Fatalf("calls=%d err=%v", calls, err)
+				if err != nil || calls.Load() != 1 {
+					t.Fatalf("calls=%d err=%v", calls.Load(), err)
 				}
-			} else if err == nil || calls != 0 {
-				t.Fatalf("calls=%d err=%v", calls, err)
+			} else if err == nil || calls.Load() != 0 {
+				t.Fatalf("calls=%d err=%v", calls.Load(), err)
 			}
 		})
 	}

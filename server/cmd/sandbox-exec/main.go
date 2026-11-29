@@ -57,8 +57,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		if err := sandboxruntime.Check(ctx, cfg, client); err != nil {
 			return 1, err
 		}
-		_, err := fmt.Fprintln(stdout, "Workspace and sandbox exec access verified; no runtime registered.")
-		return 0, err
+		if _, err := fmt.Fprintln(stdout, "Workspace and sandbox exec access verified; no runtime registered."); err != nil {
+			return 1, err
+		}
+		return 0, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -72,11 +74,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	if _, err := io.WriteString(stderr, result.Stderr); err != nil {
 		return 1, err
 	}
-	if result.Error != "" && result.ExitCode == 0 {
-		return 1, fmt.Errorf("sandbox reported an execution error")
-	}
 	if result.ExitCode < 0 || result.ExitCode > 255 {
 		return 1, fmt.Errorf("sandbox command failed")
+	}
+	if result.Error != "" {
+		code := result.ExitCode
+		if code == 0 {
+			code = 1
+		}
+		return code, fmt.Errorf("sandbox reported an execution error")
 	}
 	return result.ExitCode, nil
 }
@@ -112,6 +118,15 @@ func loadConfig(path string, getenv func(string) string) (sandboxruntime.Config,
 	var extra any
 	if decoder.Decode(&extra) != io.EOF {
 		return cfg, fmt.Errorf("configuration must contain one JSON object")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return cfg, fmt.Errorf("invalid configuration JSON")
+	}
+	for _, value := range fields {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return cfg, fmt.Errorf("configuration fields must be strings, not null")
+		}
 	}
 	return cfg, nil
 }
